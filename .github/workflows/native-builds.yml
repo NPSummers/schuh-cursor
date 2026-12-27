@@ -1,0 +1,158 @@
+name: Native desktop builds
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BUILD_TAG: native-${{ github.run_id }}
+
+jobs:
+  prepare-release:
+    name: Prepare build release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stage build assets in an unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$BUILD_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 0
+          gh release create "$BUILD_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Schuh Cursor ${GITHUB_SHA:0:7}" \
+            --notes "Automated native builds for ${GITHUB_SHA}." \
+            --draft
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-linux-gnu
+            zig_archive: zig-x86_64-linux-0.16.0.tar.xz
+            sha256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+          - platform: macos-universal
+            os: macos-latest
+            target: aarch64-macos.13.0
+            zig_archive: zig-aarch64-macos-0.16.0.tar.xz
+            sha256: b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-windows-gnu
+            zig_archive: zig-x86_64-windows-0.16.0.zip
+            sha256: 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libcairo2-dev \
+            libgtk-3-dev \
+            libpulse-dev \
+            libpulse-mainloop-glib0 \
+            libx11-dev \
+            libxi-dev \
+            pkg-config
+
+      - name: Install Zig 0.16.0
+        run: |
+          set -euo pipefail
+          archive="${{ matrix.zig_archive }}"
+          curl --fail --retry 5 --retry-all-errors --connect-timeout 30 --location \
+            "https://ziglang.org/download/0.16.0/${archive}" --output "$archive"
+          python3 - "$archive" "${{ matrix.sha256 }}" <<'PY'
+          import hashlib, sys
+          with open(sys.argv[1], "rb") as archive:
+              digest = hashlib.sha256(archive.read()).hexdigest()
+          if digest != sys.argv[2]:
+              sys.exit("Unexpected Zig archive checksum")
+          PY
+          if [[ "$archive" == *.zip ]]; then
+            python3 -m zipfile -e "$archive" .
+            cygpath -w "$PWD/${archive%.zip}" >> "$GITHUB_PATH"
+          else
+            tar -xf "$archive"
+            echo "$PWD/${archive%.tar.xz}" >> "$GITHUB_PATH"
+          fi
+
+      - name: Test on the host platform
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            zig build test --sysroot "$(xcrun --sdk macosx --show-sdk-path)" -Doptimize=ReleaseFast --summary all
+          else
+            zig build test -Doptimize=ReleaseFast --summary all
+          fi
+
+      - name: Build ReleaseFast
+        run: |
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            # Build against the libraries installed on the hosted Linux image.
+            # A cross target makes Zig discard pkg-config's native search paths.
+            zig build -Doptimize=ReleaseFast -Dcpu=baseline
+          elif [[ "${{ matrix.platform }}" == "macos-universal" ]]; then
+            sdk="$(xcrun --sdk macosx --show-sdk-path)"
+            zig build --sysroot "$sdk" '-Dtarget=aarch64-macos.13.0' -Doptimize=ReleaseFast -Dcpu=baseline
+            cp -R "zig-out/Schuh Cursor.app" "zig-out/Schuh Cursor arm64.app"
+            zig build --sysroot "$sdk" '-Dtarget=x86_64-macos.13.0' -Doptimize=ReleaseFast -Dcpu=baseline
+            lipo -create \
+              "zig-out/Schuh Cursor arm64.app/Contents/MacOS/schuh-cursor-native" \
+              "zig-out/Schuh Cursor.app/Contents/MacOS/schuh-cursor-native" \
+              -output "zig-out/Schuh Cursor.app/Contents/MacOS/schuh-cursor-native"
+          else
+            zig build '-Dtarget=${{ matrix.target }}' -Doptimize=ReleaseFast -Dcpu=baseline
+          fi
+
+      - name: Package platform output
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import plistlib; print(plistlib.load(open("assets/Info.plist","rb"))["CFBundleShortVersionString"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          name="Schuh-Cursor-$version-${{ matrix.platform }}"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            asset="$name.exe"
+            cp zig-out/bin/schuh-cursor-native.exe "$asset"
+          elif [[ "${{ runner.os }}" == "macOS" ]]; then
+            asset="$name.zip"
+            app="zig-out/Schuh Cursor.app"
+            lipo "$app/Contents/MacOS/schuh-cursor-native" -verify_arch arm64 x86_64
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict "$app"
+            (cd zig-out && zip -Xqr "../$asset" "Schuh Cursor.app")
+            unzip -qt "$asset"
+          else
+            asset="$name.tar.gz"
+            test -x zig-out/bin/schuh-cursor-native
+            tar -czf "$asset" -C zig-out/bin schuh-cursor-native
+            tar -tzf "$asset"
+          fi
+          test -s "$asset"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+
+      - name: Stage platform download in the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            gh release upload "$BUILD_TAG" "$ASSET" \
+              --repo "$GITHUB_REPOSITORY" --clobber && exit 0
+            sleep 10
+          done
+          exit 1
